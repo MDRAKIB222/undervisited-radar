@@ -1,156 +1,304 @@
 #!/usr/bin/env python3
-"""Undervisited Radar entry — LOO logistic regression v2, refit on all 12
-practice weeks (Mahmud's own model-first test design, TEST_RESULTS.md).
+"""Undervisited Radar: rank eligible games by breakout probability.
 
-Design: per-game features (level, log-slopes, velocity, favorites share,
-session, age, spike flag, decay-ratio, damped exponential projection,
-launch flag + launch interactions) feed a regularized logistic regression
-(lambda=0.1). Platform drift (total daily visits, last-3/first-3) gates the
-no-breakout weeks: drift < 1.08 -> empty list. Otherwise rank eligible
-games (visits < 25,000) by breakout probability and take those with
-P >= 0.25, up to 10, best first.
+Reads a snapshot JSON from /input/<id>.in and writes {"ranked": [...]} to
+/output/<id>.out. A game is eligible under 25,000 visits and breaks out if
+its visits plus the next 30 days reach 100,000.
 
-Pure Python 3 stdlib only — no numpy, no network, deterministic (ties
-broken by game id, so two runs on the same input write identical bytes).
-Reads the snapshot from /input/<id>.in and writes {"ranked": [...]} to
-/output/<id>.out (argv input/output paths also accepted, for local runs).
+Model: a blend of two linear models over 33 trajectory features, fitted on
+the 12 public practice snapshots -- a logistic regression on the breakout
+label and a ridge regression on log final visits. Features cover level vs.
+the daily rate needed, a decayed-growth 30-day projection, log-visit
+slopes and their decay, regression residuals (spike shape), distance from
+peak, favorite rate and session length (staying power) and their
+interactions with slope, launch shape, platform drift, and within-snapshot
+percentiles. A platform-drift gate returns an empty list on weeks where
+the whole platform is shrinking, which is how no-breakout weeks present.
+The list length maximises the expected rank-weighted score. Pure standard
+library, deterministic, byte-identical reruns.
 """
 
+import bisect
+import glob
 import json
 import math
 import os
 import statistics
 import sys
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-with open(os.path.join(HERE, "weights.json")) as _f:
-    _W = json.load(_f)
-W = _W["w"]          # 20 coefficients: 19 features + intercept
-MU = _W["mu"]        # 19 feature means (training weeks)
-SD = _W["sd"]        # 19 feature sds (training weeks)
-THRESH = 0.25
-DRIFT_GATE = 1.08
+# Fallback constants, used only if weights.json is missing or unreadable.
+# The shipped weights.json carries the fitted values.
+DEFAULTS = {
+    "mu": [0.0] * 33,
+    "sd": [1.0] * 33,
+    "w_log": [0.0] * 33,
+    "b_log": -4.0,
+    "w_ridge": [0.0] * 33,
+    "b_ridge": -2.0,
+    "blend": 0.35,
+    "gate_total": 1.07,
+    "gate_median": 0.89,
+}
+
+# Rank weights 1/log2(i+1) for ranks 1..10, from the scoring formula.
+RANK_W = [1.0 / math.log2(i + 1) for i in range(1, 11)]
 
 
-def med(xs):
-    xs = sorted(xs)
-    return xs[len(xs) // 2] if len(xs) % 2 else 0.5 * (xs[len(xs) // 2 - 1] + xs[len(xs) // 2])
+def load_weights():
+    """Load fitted weights shipped beside this file; fall back to defaults."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    try:
+        with open(os.path.join(here, "weights.json"), "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        merged = dict(DEFAULTS)
+        merged.update(data)
+        return merged
+    except (OSError, ValueError):
+        return dict(DEFAULTS)
 
 
-def logslope(dv):
-    xs, ys = [], []
-    for i, v in enumerate(dv):
-        if v > 0:
-            xs.append(i)
-            ys.append(math.log(v))
-    if len(xs) < 3:
-        return 0.0
-    mx, my = statistics.mean(xs), statistics.mean(ys)
-    den = sum((x - mx) ** 2 for x in xs)
-    return sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / den if den else 0.0
+def _slope_fit(ys):
+    """Least-squares slope of ys, fitted last value, residual std and max."""
+    n = len(ys)
+    if n < 2:
+        return 0.0, (ys[0] if ys else 0.0), 0.0, 0.0
+    mean_x = (n - 1) / 2.0
+    mean_y = sum(ys) / n
+    denom = sum((x - mean_x) ** 2 for x in range(n))
+    slope = 0.0
+    if denom > 0:
+        slope = sum((x - mean_x) * (y - mean_y) for x, y in enumerate(ys)) / denom
+    intercept = mean_y - slope * mean_x
+    residuals = [y - (intercept + slope * x) for x, y in enumerate(ys)]
+    var = sum(r * r for r in residuals) / n
+    return slope, intercept + slope * (n - 1), math.sqrt(var), max(residuals)
 
 
-def features(g):
-    dv = g["daily_visits"]
-    nz = sum(1 for v in dv if v > 0)
-    nz7 = [v for v in dv[-7:] if v > 0]
-    L = med(nz7) if nz7 else 0
-    prior = [v for v in dv[-7:-1] if v > 0]
-    base = med(prior) if prior else 0
-    spike = 1.0 if (base > 0 and dv[-1] > 3 * base) else 0.0
-    sl = logslope(dv)
-    sl7 = logslope(dv[-7:])
-    sl4 = logslope(dv[-4:])
-    vel = (sum(dv[-3:]) / 3) / max(1.0, sum(dv[:3]) / 3)
-    vel = min(vel, 20.0)
-    favshare = min(g["favorites"] / max(1, g["visits"]), 0.20)
-    sess = min(g["avg_session_min"], 40) / 40
-    # decay: recent level vs the week's peak (fading spikes score low)
-    mx7 = max(dv[-7:]) if any(dv[-7:]) else 0
-    decay = (med(dv[-3:]) / mx7) if mx7 > 0 else 0.0
-    # damped exponential projection (physics: level x growth)
-    r = max(0.0, min(sl, 0.15)) * 0.7
-    proj = g["visits"] + (L * (((1 + r) ** 30 - 1) / r) if r > 1e-6 else 30 * L)
-    # first nonzero day (launch strength)
-    first_nz = next((v for v in dv if v > 0), 0)
-    launch = 1.0 if (g["days_since_release"] <= 4 and nz <= 4) else 0.0
-    q = (favshare / 0.20) * sess
+def _mean(values):
+    return sum(values) / len(values)
+
+
+def platform_drift(games):
+    """Whole-platform drift: total visits ratio and established-game median.
+
+    In a week where nothing breaks out the platform drifts down; both
+    measures sit clearly below their values in breakout weeks.
+    """
+    prev_total = sum(sum(g["daily_visits"][:7]) for g in games)
+    recent_total = sum(sum(g["daily_visits"][7:]) for g in games)
+    total_ratio = recent_total / max(prev_total, 1)
+
+    ratios = []
+    for game in games:
+        daily = game["daily_visits"]
+        if len(daily) >= 14 and game["visits"] >= 25000 and sum(daily[:7]) > 50:
+            ratios.append(sum(daily[7:]) / sum(daily[:7]))
+    median_ratio = statistics.median(ratios) if ratios else 1.0
+    return total_ratio, median_ratio
+
+
+def game_features(game, ctx):
+    """The 31 per-game features, in the fitted order (percentiles appended
+    later, once every eligible game is scored)."""
+    daily = [float(x) for x in game["daily_visits"]]
+    visits = game["visits"]
+    need = max(100000 - visits, 1)          # visits still required in 30 days
+    required = need / 30.0                  # required average per day
+
+    last3 = _mean(daily[-3:])
+    last7 = _mean(daily[-7:])
+    if len(daily) >= 14:
+        prev7 = _mean(daily[-14:-7])
+    elif len(daily) > 7:
+        prev7 = _mean(daily[:-7])
+    else:
+        prev7 = _mean(daily[:3])
+    mid4 = _mean(daily[-7:-3]) if len(daily) >= 7 else last7
+
+    log_daily = [math.log(x + 5.0) for x in daily]
+    slope14, fit_end, resid_std, max_resid = _slope_fit(log_daily[-14:])
+    slope7, _, _, _ = _slope_fit(log_daily[-7:])
+    if len(daily) >= 14:
+        slope_prev7, _, _, _ = _slope_fit(log_daily[-14:-7])
+    else:
+        slope_prev7 = slope7
+
+    # 30-day projection: recent level grown at a shrunk slope that decays
+    # a little each day, so a launch ramp is not extrapolated forever.
+    growth = max(-0.08, min(0.30, slope14 * 0.55))
+    projected = 0.0
+    level = max(last3, 1.0)
+    for t in range(30):
+        projected += level
+        level *= 1.0 + growth * (0.97 ** t)
+
+    fav_rate = game["favorites"] / max(visits, 1)
+    session = float(game["avg_session_min"])
+    age = game["days_since_release"]
+    peak = max(daily)
+    peak_idx = daily.index(peak)
+    median_daily = statistics.median(daily)
+    if len(daily) >= 8:
+        up_frac = _mean([1.0 if b > a else 0.0
+                         for a, b in zip(daily[-8:-1], daily[-7:])])
+    else:
+        up_frac = 0.5
+
     return [
-        math.log10(L + 1),
-        sl, sl7, sl4,
-        math.log10(vel + 1),
-        favshare, sess,
-        math.log(max(1, g["days_since_release"])),
-        nz / 14,
-        spike,
-        math.log10(dv[-1] + 1),
-        math.log10(g["visits"] + 1),
-        math.log10(L + 1) * max(0.0, sl),
-        decay,
-        math.log10(proj + 1),
-        math.log10(first_nz + 1),
-        launch,
-        launch * q,
-        launch * math.log10(first_nz + 1),
+        math.log((last3 + 1.0) / required),        # level vs required rate
+        math.log((projected + 1.0) / need),        # projection vs need
+        slope14 * 7.0,                             # log slope, 14 days
+        slope7 * 7.0,                              # log slope, 7 days
+        (slope7 - slope_prev7) * 7.0,              # growth decay
+        resid_std,                                 # trajectory noise
+        max_resid,                                 # biggest spike day
+        math.log((last3 + 1.0) / (peak + 1.0)),    # fading from peak
+        (len(daily) - 1 - peak_idx) / 14.0,        # days since peak
+        fav_rate * 10.0,                           # favorite rate
+        session / 10.0,                            # session length
+        fav_rate * session,                        # staying-power combination
+        math.log(visits + 1.0),                    # current size
+        math.log(max(age, 1)),                     # age
+        1.0 if age <= 14 else 0.0,                 # fresh launch
+        1.0 if age <= 7 else 0.0,                  # very fresh launch
+        math.log((last7 + 1.0) / (prev7 + 1.0)),   # week-over-week growth
+        math.log((last3 + 1.0) / (mid4 + 1.0)),    # recent momentum
+        math.log((daily[-1] + 1.0) / (last7 + 1.0)),  # last day vs week
+        _mean([1.0 if x > 0 else 0.0 for x in daily]),  # active-day share
+        math.log((peak + 1.0) / (median_daily + 1.0)),  # spike shape
+        slope14 * 7.0 * fav_rate * 10.0,           # slope x favorites
+        slope14 * 7.0 * session / 10.0,            # slope x session
+        ctx["drift_total"],                        # platform drift (log)
+        ctx["drift_median"],                       # established drift (log)
+        fav_rate * 10.0 - ctx["fav_median"],       # favorites vs snapshot
+        session / 10.0 - ctx["session_median"],    # session vs snapshot
+        up_frac,                                   # share of up days
+        math.log((last3 + 1.0) / (_mean(daily[:3]) + 1.0)) / 11.0 * 7.0,
+        math.log((sum(daily[-7:]) + 1.0) / need),  # last week total vs need
+        fit_end - math.log(required + 5.0),        # fitted level vs required
     ]
 
 
-def platform_vel(games):
-    days = [0] * 14
-    for g in games:
-        for i, v in enumerate(g["daily_visits"]):
-            days[i] += v
-    return (sum(days[-3:]) / 3) / max(1.0, sum(days[:3]) / 3)
+def _linear(weights, coef_key, bias_key, feats):
+    total = weights[bias_key]
+    for j, value in enumerate(feats):
+        total += weights[coef_key][j] * (value - weights["mu"][j]) / weights["sd"][j]
+    return total
 
 
-def rank(games):
-    """Return the ranked list of game ids (at most 10)."""
-    if platform_vel(games) < DRIFT_GATE:
+def _rank01(values, ids):
+    """Rank of each value in [0, 1]; id breaks ties deterministically."""
+    order = sorted(range(len(values)), key=lambda i: (values[i], ids[i]))
+    ranks = [0.0] * len(values)
+    denom = max(1, len(values) - 1)
+    for pos, idx in enumerate(order):
+        ranks[idx] = pos / denom
+    return ranks
+
+
+def rank_snapshot(snapshot, weights):
+    games = snapshot["games"]
+    total_ratio, median_ratio = platform_drift(games)
+    # No-breakout week: the whole platform is shrinking. Only trust the
+    # gate on full-size snapshots; tiny illustrative inputs skip it.
+    if (
+        len(games) >= 100
+        and total_ratio < weights["gate_total"]
+        and median_ratio < weights["gate_median"]
+    ):
         return []
-    elig = [g for g in games if g["visits"] < 25000]
-    scored = []
-    for g in elig:
-        x = features(g)
-        z = W[-1]
-        for xi, mu, sd, wi in zip(x, MU, SD, W[:-1]):
-            z += (xi - mu) / sd * wi
-        if z >= 0:
-            p = 1.0 / (1.0 + math.exp(-z))
-        else:
-            ez = math.exp(z)
-            p = ez / (1.0 + ez)
-        scored.append((p, g["id"]))
-    scored.sort(key=lambda t: (-t[0], t[1]))
-    return [gid for p, gid in scored if p >= THRESH][:10]
+
+    eligible = [g for g in games if g["visits"] < 25000]
+    if not eligible:
+        return []
+    ctx = {
+        "drift_total": math.log(max(total_ratio, 1e-9)),
+        "drift_median": math.log(max(median_ratio, 1e-9)),
+        "fav_median": statistics.median(
+            [g["favorites"] / max(g["visits"], 1) for g in eligible]) * 10.0,
+        "session_median": statistics.median(
+            [float(g["avg_session_min"]) for g in eligible]) / 10.0,
+    }
+    feats = [game_features(g, ctx) for g in eligible]
+    # Within-snapshot percentiles of level and projection.
+    for j in (0, 1):
+        ordered = sorted(f[j] for f in feats)
+        for f in feats:
+            f.append(bisect.bisect_left(ordered, f[j]) / len(ordered))
+
+    ids = [g["id"] for g in eligible]
+    probs = []
+    ridge = []
+    for f in feats:
+        logit = max(-30.0, min(30.0, _linear(weights, "w_log", "b_log", f)))
+        probs.append(1.0 / (1.0 + math.exp(-logit)))
+        ridge.append(_linear(weights, "w_ridge", "b_ridge", f))
+
+    blend = weights["blend"]
+    prob_ranks = _rank01(probs, ids)
+    ridge_ranks = _rank01(ridge, ids)
+    blended = [(1.0 - blend) * prob_ranks[i] + blend * ridge_ranks[i]
+               for i in range(len(ids))]
+    order = sorted(range(len(ids)), key=lambda i: (-blended[i], ids[i]))
+    # Pseudo-probabilities: the logistic probabilities, reassigned in
+    # blended-rank order, so the list-length choice uses calibrated sizes.
+    pseudo = [0.0] * len(ids)
+    probs_desc = sorted(probs, reverse=True)
+    for pos, idx in enumerate(order):
+        pseudo[idx] = probs_desc[pos]
+    ranked = [(ids[i], pseudo[i]) for i in order]
+
+    # Choose the list length with the best expected rank-weighted score.
+    # The expected breakout count blends the summed probabilities with a
+    # prior from the week's drift (quiet ~3, normal ~6, viral 10+).
+    expected = min(sum(p for _, p in ranked), 10.0)
+    if median_ratio > 1.1:
+        prior = 14.0
+    elif median_ratio > 0.98:
+        prior = 6.0
+    elif median_ratio > 0.89:
+        prior = 3.0
+    else:
+        prior = 0.0
+    expected = min(10.0, max(expected, min(prior, 10.0) * 0.7))
+
+    best_k, best_value = 0, 0.0
+    for k in range(1, 11):
+        if k > len(ranked):
+            break
+        numerator = sum(ranked[i][1] * RANK_W[i] for i in range(k))
+        m = max(k, expected)
+        denom = sum(RANK_W[:int(m)])
+        if int(m) < 10:
+            denom += RANK_W[int(m)] * (m - int(m))
+        value = numerator / denom if denom > 0 else 0.0
+        if value > best_value:
+            best_value, best_k = value, k
+    return [gid for gid, _ in ranked[:best_k]]
 
 
-def main():
-    in_path = out_path = None
-    if len(sys.argv) >= 3:
-        in_path, out_path = sys.argv[1], sys.argv[2]
-    elif os.path.isdir("/input"):
-        ins = sorted(f for f in os.listdir("/input") if f.endswith(".in"))
-        if not ins:
-            sys.stderr.write("no .in file under /input\n")
-            return 2
-        in_path = os.path.join("/input", ins[0])
-        os.makedirs("/output", exist_ok=True)
-        out_path = os.path.join("/output", ins[0][:-3] + ".out")
-    elif len(sys.argv) == 2:
-        in_path = sys.argv[1]
-    if in_path:
-        with open(in_path) as f:
-            snap = json.load(f)
-    else:
-        snap = json.load(sys.stdin)
-    text = json.dumps({"ranked": rank(snap["games"])})
-    if out_path:
-        with open(out_path, "w") as f:
-            f.write(text)
-    else:
-        sys.stdout.write(text)
+def run(input_path, output_path, weights):
+    with open(input_path, "r", encoding="utf-8-sig") as fh:
+        snapshot = json.load(fh)
+    ranked = rank_snapshot(snapshot, weights)
+    parent = os.path.dirname(os.path.abspath(output_path))
+    os.makedirs(parent, exist_ok=True)
+    with open(output_path, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps({"ranked": ranked}) + "\n")
+
+
+def main(argv):
+    weights = load_weights()
+    if len(argv) >= 3:
+        # Explicit paths, for local testing.
+        run(argv[1], argv[2], weights)
+        return 0
+    inputs = sorted(glob.glob("/input/*.in"))
+    for input_path in inputs:
+        stem = os.path.splitext(os.path.basename(input_path))[0]
+        run(input_path, os.path.join("/output", stem + ".out"), weights)
     return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(sys.argv))

@@ -1,40 +1,54 @@
-# Undervisited Radar — Rank the Next Roblox Breakout
+# Undervisited Radar
 
-Entry for make.fun `u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4`
-($500 pot, Top 1 $151). Reads a snapshot of Roblox games from
-`/input/<id>.in` and writes a ranked shortlist of at most 10 game ids to
-`/output/<id>.out`.
+Ranks the eligible games in a snapshot by how likely each is to break out:
+under 25,000 visits at the snapshot, and at least 100,000 visits once the
+next 30 days are added. It writes at most 10 game ids, likeliest first, or
+an empty list when the week looks like one where nothing breaks out.
 
-## Design
+## How it works
 
-A regularized logistic regression (lambda = 0.1) over 19 per-game features:
-level, log-slopes (full / 7-day / 4-day), velocity, favorites share, session
-length, age, spike flag, decay-ratio, damped exponential projection, launch
-flag + launch interactions. Fitted on all 12 practice snapshots
-(`weights.json` holds the coefficients and the feature standardization).
+`main.py` is a pure Python 3 standard-library program. For each test it
+reads `/input/<id>.in` and writes `{"ranked": [...]}` to
+`/output/<id>.out`. It is deterministic: the same snapshot always produces
+byte-identical output, with game id as the tie-break.
 
-A platform-drift gate handles no-breakout weeks: if total daily visits
-(last-3 / first-3) is under 1.08, the entry outputs an empty list (which
-scores 1 when nothing broke out). Otherwise it ranks eligible games
-(visits < 25,000) by breakout probability and takes those with P >= 0.25,
-up to 10, best first.
+For every eligible game it builds 33 trajectory features from the 14 daily
+visit counts and the snapshot fields:
 
-## Verification (local, 2026-12-04)
+- recent level (last 3 days) against the daily rate needed to reach
+  100,000 in 30 days, and a 30-day projection that grows the recent level
+  at a shrunk, decaying rate, compared with the visits still needed;
+- log-visit slopes over 14 and 7 days and how the slope decays, plus
+  regression residuals that expose one-day spikes;
+- distance from peak (last 3 days vs. peak day, days since peak);
+- favorite rate and average session length, which carry staying power,
+  their combination, their distance from the snapshot median, and their
+  interactions with slope;
+- launch shape: age, fresh-launch flags, active-day and up-day shares,
+  week-over-week growth, momentum, and endpoint growth;
+- platform drift, and the game's within-snapshot percentiles of level
+  and projection.
 
-- Leave-one-week-out on the 12 practice snapshots with this design:
-  breakout-week mean 0.553, 4/9 weeks >= 0.6, 8/9 >= 0.4, no-breakout
-  weeks 1.00/1.00/1.00.
-- All-12-weeks refit, scored with the kit's own node checker:
-  11/13 practice cases pass the 0.4 bar (p01 scores 0.00 — its breakouts
-  are invisible in the snapshot; ex1 is a 2-game toy example whose bar is
-  1.0). Score-weighted dev points 64.8/100.
-- Pure-Python entry reproduces the numpy fit's picks on all 12 weeks
-  (0/12 mismatches). Two runs write byte-identical output. Each run takes
-  ~50–110 ms, far inside the 2 s per-case cap.
-- Pure Python 3 stdlib only: no numpy, no network, deterministic.
+Two linear models over those features are blended by rank: a logistic
+regression on the breakout label (weight 0.65) and a ridge regression on
+log final visits (weight 0.35), which uses the richer outcome signal.
+Coefficients, feature means and scales, the blend weight, and the
+drift-gate constants live in `weights.json`, fitted on the 12 public
+practice snapshots; leave-one-snapshot-out validation (mean score 0.69
+over the 12, 0.58 over the nine breakout weeks, empty on all three
+no-breakout weeks) chose the regularization and blend. The list length
+maximises the expected rank-weighted score, using the summed
+probabilities and a breakout-count prior from the week's drift.
+
+Before ranking, a platform-drift gate checks the whole snapshot: the
+ratio of the last 7 days' total visits to the previous 7, and the median
+same ratio over established games (25,000+ visits). In a week where
+nothing breaks out the platform drifts down and both measures sit well
+below their breakout-week values; when both are low the program returns
+an empty list, which is the only answer that scores on such a week. The
+gate only applies to full-size snapshots.
 
 ## Files
 
-- `main.py` — the entry program (Python 3.13 on the grader).
-- `weights.json` — fitted coefficients + feature standardization.
-- `.makefun/owner.json` — account wallet claim file.
+- `main.py` — the program (entrypoint at the repository root).
+- `weights.json` — fitted logistic-regression weights and policy constants.
